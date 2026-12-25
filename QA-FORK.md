@@ -44,6 +44,10 @@ pcsx2-headless ROM --out DIR --bios FILE --lua SCRIPT [--memcard FILE] [--timeou
   the call).
 - `pcsx2/GS/GS.{h,cpp}`: adds `GSDumpLocalMemory(std::vector<u8>&)` to copy the 4 MB GS VRAM (`m_mem.m_vm8`) on the
   GS thread.
+- `pcsx2/SPU2/{Mixer.cpp,Reverb.cpp,defs.h}`: adds a null-output fast path (`spu2MixNull` / `DoReverbNull`) when
+  `SPU2/Output` `Backend = Null` and audio capture is inactive, skipping 28-sample ADPCM PCM decoding, 4-tap
+  Gaussian interpolation, reverb FIR DSP, and float/DCFilter output while keeping AutoDMA (`ReadInput`), ADSR,
+  ENDX, pitch-modulation sources, and voice/capture/reverb IRQs intact.
 
 ## Building (Windows x64)
 

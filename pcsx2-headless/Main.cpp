@@ -1317,17 +1317,20 @@ static bool InitPCSX2Config()
 		return false;
 	}
 	s_settings.SetIntValue("EmuCore/GS", "Renderer", static_cast<int>(rtype));
-	s_settings.SetIntValue("EmuCore/GS", "SWExtraThreads", std::max(0, s_cfg.sw_threads));
+	s_settings.SetIntValue("EmuCore/GS", "extrathreads", std::max(0, s_cfg.sw_threads));
 	s_settings.SetBoolValue("EmuCore/GS", "FrameLimitEnable", false);
-	s_settings.SetIntValue("EmuCore/GS", "VsyncEnable", 0);
+	s_settings.SetBoolValue("EmuCore/GS", "VsyncEnable", false);
 	s_settings.SetBoolValue("EmuCore/GS", "DisableShaderCache", true);
-	s_settings.SetBoolValue("EmuCore/GS", "OsdShowMessages", false);
+	s_settings.SetIntValue("EmuCore/GS", "OsdMessagesPos", 0);
+	s_settings.SetIntValue("EmuCore/GS", "OsdPerformancePos", 0);
 	s_settings.SetBoolValue("EmuCore/GS", "OsdShowFPS", false);
 	s_settings.SetBoolValue("EmuCore/GS", "OsdShowResolution", false);
 	s_settings.SetBoolValue("EmuCore/GS", "OsdShowGSStats", false);
 
-	// No audio device, no host input sources, clean DualShock2 on port 1
-	s_settings.SetStringValue("SPU2/Output", "OutputModule", "nullout");
+	// No audio device, no timestretch, no host input sources, clean DualShock2 on port 1
+	s_settings.SetStringValue("SPU2/Output", "Backend", "Null");
+	s_settings.SetStringValue("SPU2/Output", "SyncMode", "Disabled");
+	s_settings.SetBoolValue("SPU2/Output", "OutputMuted", true);
 	s_settings.SetBoolValue("InputSources", "SDL", false);
 	s_settings.SetBoolValue("InputSources", "XInput", false);
 	s_settings.SetBoolValue("InputSources", "DInput", false);

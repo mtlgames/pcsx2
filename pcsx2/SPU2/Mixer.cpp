@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
 // SPDX-License-Identifier: GPL-3.0+
 
+#include "Config.h"
 #include "Host/AudioStream.h"
 #include "SPU2/Debug.h"
 #include "SPU2/defs.h"
@@ -519,8 +520,97 @@ static __forceinline StereoOut32 MixCore(const uint coreidx, const VoiceMixSet& 
 	return TD + ApplyVolume(RV, thiscore.FxVol);
 }
 
+static __forceinline void DecodeSamplesNull(uint coreidx, uint voiceidx)
+{
+	V_Core& thiscore(Cores[coreidx]);
+	V_Voice& vc(thiscore.Voices[voiceidx]);
+
+	UpdateBlockHeader(thiscore, voiceidx);
+
+	if (((int)(vc.DecPosWrite - vc.DecPosRead)) > 12)
+		return;
+
+	vc.DecPosWrite += 4;
+
+	IncrementNextA(thiscore, voiceidx);
+	if ((vc.NextA & 7) == 0)
+	{
+		if (vc.LoopFlags & XAFLAG_LOOP_END)
+		{
+			thiscore.Regs.ENDX |= (1 << voiceidx);
+			vc.NextA = vc.LoopStartA;
+			if (!(vc.LoopFlags & XAFLAG_LOOP))
+				vc.Stop();
+		}
+
+		IncrementNextA(thiscore, voiceidx);
+		vc.SBuffer = nullptr;
+	}
+}
+
+static __forceinline void MixVoiceNull(uint coreidx, uint voiceidx)
+{
+	V_Core& thiscore(Cores[coreidx]);
+	// If the next voice uses pitch modulation from this voice's OutX, run full MixVoice.
+	if (voiceidx + 1 < V_Core::NumVoices && thiscore.Voices[voiceidx + 1].Modulated)
+	{
+		MixVoice(coreidx, voiceidx);
+		return;
+	}
+
+	V_Voice& vc(thiscore.Voices[voiceidx]);
+	vc.Volume.Update();
+	DecodeSamplesNull(coreidx, voiceidx);
+
+	if (vc.ADSR.Phase > V_ADSR::PHASE_STOPPED)
+		CalculateADSR(thiscore, voiceidx);
+
+	UpdatePitch(coreidx, voiceidx);
+	ConsumeSamples(thiscore, voiceidx);
+}
+
+static __forceinline void spu2MixNull()
+{
+	// Keep AutoDMA transfers and IRQs running identically.
+	Cores[0].ReadInput();
+	if (!(PlayMode & 8))
+		Cores[1].ReadInput();
+	else
+		Cores[1].ReadInput_HiFi();
+
+	for (uint coreidx = 0; coreidx < 2; ++coreidx)
+	{
+		V_Core& thiscore(Cores[coreidx]);
+		for (uint voiceidx = 0; voiceidx < V_Core::NumVoices; ++voiceidx)
+			MixVoiceNull(coreidx, voiceidx);
+		thiscore.MasterVol.Update();
+		UpdateNoise(thiscore);
+		thiscore.DoReverbNull();
+	}
+
+	// Capture-area IRQs (0x400..0x1FFF, every 0x200 block + OutPos).
+	for (int i = 0; i < 2; i++)
+	{
+		if (Cores[i].IRQEnable)
+		{
+			const u32 irqa = Cores[i].IRQA;
+			if (irqa >= 0x400 && irqa < 0x2000 && (irqa & 0x1FF) == static_cast<u32>(OutPos))
+				SetIrqCall(i);
+		}
+	}
+
+	OutPos++;
+	if (OutPos >= 0x200)
+		OutPos = 0;
+}
+
 void spu2Mix()
 {
+	if (EmuConfig.SPU2.Backend == AudioBackend::Null && !SPU2::IsAudioCaptureActive())
+	{
+		spu2MixNull();
+		return;
+	}
 	// Note: Playmode 4 is SPDIF, which overrides other inputs.
 	StereoOut32 InputData[2] =
 		{

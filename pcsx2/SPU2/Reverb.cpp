@@ -159,3 +159,48 @@ StereoOut32 V_Core::DoReverb(StereoOut32 Input)
 
 	return ReverbUpsample(*this);
 }
+
+void V_Core::DoReverbNull()
+{
+	if (EffectsStartA >= EffectsEndA)
+		return;
+
+	if (FxEnable &&
+		((Cores[0].IRQEnable && Cores[0].IRQA >= EffectsStartA && Cores[0].IRQA <= EffectsEndA) ||
+		 (Cores[1].IRQEnable && Cores[1].IRQA >= EffectsStartA && Cores[1].IRQA <= EffectsEndA)))
+	{
+		const bool R = Cycles & 1;
+		const s32 addrs[14] = {
+			RevbGetIndexer(R ? Revb.SAME_R_SRC : Revb.SAME_L_SRC),
+			RevbGetIndexer(R ? Revb.SAME_R_DST : Revb.SAME_L_DST),
+			RevbGetIndexer(R ? Revb.SAME_R_DST - 1 : Revb.SAME_L_DST - 1),
+			RevbGetIndexer(R ? Revb.DIFF_L_SRC : Revb.DIFF_R_SRC),
+			RevbGetIndexer(R ? Revb.DIFF_R_DST : Revb.DIFF_L_DST),
+			RevbGetIndexer(R ? Revb.DIFF_R_DST - 1 : Revb.DIFF_L_DST - 1),
+			RevbGetIndexer(R ? Revb.COMB1_R_SRC : Revb.COMB1_L_SRC),
+			RevbGetIndexer(R ? Revb.COMB2_R_SRC : Revb.COMB2_L_SRC),
+			RevbGetIndexer(R ? Revb.COMB3_R_SRC : Revb.COMB3_L_SRC),
+			RevbGetIndexer(R ? Revb.COMB4_R_SRC : Revb.COMB4_L_SRC),
+			RevbGetIndexer(R ? (Revb.APF1_R_DST - Revb.APF1_SIZE) : (Revb.APF1_L_DST - Revb.APF1_SIZE)),
+			RevbGetIndexer(R ? Revb.APF1_R_DST : Revb.APF1_L_DST),
+			RevbGetIndexer(R ? (Revb.APF2_R_DST - Revb.APF2_SIZE) : (Revb.APF2_L_DST - Revb.APF2_SIZE)),
+			RevbGetIndexer(R ? Revb.APF2_R_DST : Revb.APF2_L_DST),
+		};
+		for (int i = 0; i < 2; i++)
+		{
+			if (!Cores[i].IRQEnable)
+				continue;
+			const s32 irqa = static_cast<s32>(Cores[i].IRQA);
+			for (s32 a : addrs)
+			{
+				if (irqa == a)
+				{
+					SetIrqCall(i);
+					break;
+				}
+			}
+		}
+	}
+
+	RevbSampleBufPos = (RevbSampleBufPos + 1) & 63;
+}
