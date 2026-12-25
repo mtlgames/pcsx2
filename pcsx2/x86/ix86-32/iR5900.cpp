@@ -1575,8 +1575,12 @@ void dynarecCheckBreakpoint()
 	recExitExecution();
 }
 
-void dynarecMemcheck(size_t i)
+void dynarecMemcheck(u32 packed, u32 addr)
 {
+	const size_t i = packed & 0xFFFFu;
+	const u32 size = (packed >> 16) & 0xFFu;
+	const bool write = ((packed >> 24) & 1u) != 0;
+
 	if (CBreakPoints::CheckSkipFirst(BREAKPOINT_EE, pc) != 0)
 	{
 		CBreakPoints::ClearSkipFirst(BREAKPOINT_EE);
@@ -1591,7 +1595,7 @@ void dynarecMemcheck(size_t i)
 			return;
 	}
 
-	if (!CBreakPoints::HandleMemCheckHit(BREAKPOINT_EE, mc.start, mc.end))
+	if (!CBreakPoints::HandleMemCheckHit(BREAKPOINT_EE, mc.start, mc.end, addr, size, write, pc))
 		return;
 
 	CBreakPoints::SetBreakpointTriggered(true, BREAKPOINT_EE);
@@ -1642,8 +1646,12 @@ void recMemcheck(u32 op, u32 bits, bool store)
 		// hit the breakpoint
 		if (checks[i].result & MEMCHECK_BREAK)
 		{
-			xMOV(eax, i);
-			xFastCall((void*)dynarecMemcheck, eax);
+			const u32 packed = (static_cast<u32>(i) & 0xFFFFu) | ((bits / 8u) << 16) | (store ? (1u << 24) : 0u);
+			xPUSH(rcx);
+			xPUSH(rdx);
+			xFastCall((void*)dynarecMemcheck, packed, ecx);
+			xPOP(rdx);
+			xPOP(rcx);
 		}
 
 		next1.SetTarget();

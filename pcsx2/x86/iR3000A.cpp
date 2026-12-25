@@ -1374,8 +1374,11 @@ static bool psxDynarecCheckBreakpoint()
 	return true;
 }
 
-static bool psxDynarecMemcheck(size_t i)
+static bool psxDynarecMemcheck(u32 packed, u32 addr)
 {
+	const size_t i = packed & 0xFFFFu;
+	const u32 size = (packed >> 16) & 0xFFu;
+	const bool write = ((packed >> 24) & 1u) != 0;
 	const u32 pc = psxRegs.pc;
 	const auto mc = CBreakPoints::GetMemChecks(BREAKPOINT_IOP)[i];
 
@@ -1390,7 +1393,7 @@ static bool psxDynarecMemcheck(size_t i)
 			return false;
 	}
 
-	if (!CBreakPoints::HandleMemCheckHit(BREAKPOINT_IOP, mc.start, mc.end))
+	if (!CBreakPoints::HandleMemCheckHit(BREAKPOINT_IOP, mc.start, mc.end, addr, size, write, pc))
 		return false;
 
 	CBreakPoints::SetBreakpointTriggered(true, BREAKPOINT_IOP);
@@ -1440,8 +1443,12 @@ static void psxRecMemcheck(u32 op, u32 bits, bool store)
 
 		if (checks[i].result & MEMCHECK_BREAK)
 		{
-			xMOV(eax, i);
-			xFastCall((void*)psxDynarecMemcheck, eax);
+			const u32 packed = (static_cast<u32>(i) & 0xFFFFu) | ((bits / 8u) << 16) | (store ? (1u << 24) : 0u);
+			xPUSH(rcx);
+			xPUSH(rdx);
+			xFastCall((void*)psxDynarecMemcheck, packed, ecx);
+			xPOP(rdx);
+			xPOP(rcx);
 			xTEST(al, al);
 			xJNZ(iopExitRecompiledCode);
 		}

@@ -22,6 +22,18 @@ std::vector<MemCheck*> CBreakPoints::cleanupMemChecks_;
 bool CBreakPoints::breakpointTriggered_ = false;
 BreakPointCpu CBreakPoints::breakpointTriggeredCpu_;
 bool CBreakPoints::corePaused = false;
+CBreakPoints::ExecHookCallback CBreakPoints::execHookCallback_;
+CBreakPoints::MemHookCallback CBreakPoints::memHookCallback_;
+
+void CBreakPoints::SetExecHookCallback(ExecHookCallback cb)
+{
+	execHookCallback_ = std::move(cb);
+}
+
+void CBreakPoints::SetMemHookCallback(MemHookCallback cb)
+{
+	memHookCallback_ = std::move(cb);
+}
 
 // called from the dynarec
 u32 standardizeBreakpointAddress(u32 addr)
@@ -499,6 +511,9 @@ bool CBreakPoints::HandleBreakpointHit(BreakPointCpu cpu, u32 addr)
 		: breakpoint.logFormat;
 	const bool continueOnHit = breakpoint.continueOnHit;
 
+	if (execHookCallback_ && execHookCallback_(cpu, addr))
+		return false;
+
 	if (instrumentationEnabled)
 		LogInstrumentation(cpu, logFormat);
 
@@ -515,6 +530,12 @@ bool CBreakPoints::HandleBreakpointHit(BreakPointCpu cpu, u32 addr)
 
 bool CBreakPoints::HandleMemCheckHit(BreakPointCpu cpu, u32 start, u32 end)
 {
+	return HandleMemCheckHit(cpu, start, end, start, end - start, false,
+		cpu == BREAKPOINT_EE ? cpuRegs.pc : psxRegs.pc);
+}
+
+bool CBreakPoints::HandleMemCheckHit(BreakPointCpu cpu, u32 start, u32 end, u32 addr, u32 size, bool write, u32 pc)
+{
 	const size_t memCheckIndex = FindMemCheck(cpu, start, end);
 	if (memCheckIndex == INVALID_MEMCHECK)
 		return false;
@@ -523,11 +544,17 @@ bool CBreakPoints::HandleMemCheckHit(BreakPointCpu cpu, u32 start, u32 end)
 	memCheck.hitsSinceEnabled++;
 	memCheck.totalHits++;
 
+	if (memHookCallback_ && memHookCallback_(cpu, addr, size, write, pc))
+		return false;
+
 	const bool instrumentationEnabled = memCheck.instrumentationEnabled;
 	const std::string logFormat = memCheck.logFormat.empty()
 		? GetMemCheckDefaultLogFormat(cpu)
 		: memCheck.logFormat;
 	const bool continueOnHit = memCheck.continueOnHit;
+
+	if (execHookCallback_ && execHookCallback_(cpu, addr))
+		return false;
 
 	if (instrumentationEnabled)
 		LogInstrumentation(cpu, logFormat);

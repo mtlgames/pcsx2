@@ -1,0 +1,71 @@
+# agent-qa: Windows x64 build of pcsx2-headless (MSVC + Ninja, Release x64, Qt-free),
+# packaged with non-Qt runtime DLLs and resources/ as pcsx2-headless-qa-<sha>-win64.zip.
+name: agent-qa Windows build
+
+on:
+  push:
+    branches: [agent-qa]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download prebuilt Windows dependencies
+        shell: bash
+        run: |
+          set -e
+          curl -fsSL -o deps.7z \
+            "https://github.com/PCSX2/pcsx2-windows-dependencies/releases/download/latest-windows-dependencies/pcsx2-windows-dependencies.7z"
+          7z x -y -bso0 deps.7z
+          rm deps.7z
+
+      - name: Build pcsx2-headless
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do set "VSINSTPATH=%%i"
+          call "%VSINSTPATH%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          cmake . -B build-headless -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+            "-DCMAKE_PREFIX_PATH=%cd%\deps" ^
+            -DENABLE_QT_UI=OFF -DENABLE_GSRUNNER=OFF -DENABLE_TESTS=OFF -DDISABLE_ADVANCE_SIMD=ON || exit /b 1
+          cmake --build build-headless --target pcsx2-headless || exit /b 1
+
+      - name: Package
+        shell: bash
+        run: |
+          set -e
+          sha=$(git rev-parse --short=8 HEAD)
+          mkdir -p pkg
+          cp build-headless/pcsx2-headless/pcsx2-headless.exe pkg/
+          for pat in freetype.dll harfbuzz.dll jpeg62.dll libpng16.dll libsharpyuv.dll \
+                     libwebp.dll libwebpdemux.dll libwebpmux.dll lz4.dll SDL3.dll \
+                     shaderc_shared.dll z.dll zstd.dll plutovg.dll plutosvg.dll ryml.dll \
+                     'avcodec-*.dll' 'avformat-*.dll' 'avutil-*.dll' 'swresample-*.dll' 'swscale-*.dll' \
+                     dxcompiler.dll; do
+            for f in deps/bin/$pat; do
+              [ -f "$f" ] && cp "$f" pkg/
+            done
+          done
+          [ -d deps/bin/D3D12 ] && cp -r deps/bin/D3D12 pkg/
+          cp -r bin/resources pkg/
+          rm -f pkg/resources/fonts/Twemoji*
+          cp QA-FORK.md pkg/
+          cat > pkg/SOURCE-QA.txt <<EOF
+          PCSX2 QA fork, agent-qa $sha: https://github.com/$GITHUB_REPOSITORY/tree/agent-qa (see QA-FORK.md)
+          pcsx2-headless.exe is built from that commit (MSVC + Ninja, Release x64, GitHub Actions run $GITHUB_RUN_ID).
+          Runtime DLLs come from PCSX2/pcsx2-windows-dependencies (latest-windows-dependencies). GPL-3.0+: source at the URL above.
+          EOF
+          sed -i 's/^          //' pkg/SOURCE-QA.txt
+          zipname="pcsx2-headless-qa-$sha-win64.zip"
+          (cd pkg && 7z a -tzip -bso0 "$GITHUB_WORKSPACE/$zipname" .)
+          echo "ZIP=$zipname" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pcsx2-headless-qa-win64
+          path: ${{ env.ZIP }}

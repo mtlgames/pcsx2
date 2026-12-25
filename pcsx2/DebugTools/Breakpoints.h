@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <functional>
 #include <iterator>
 #include <vector>
 
@@ -143,6 +144,11 @@ public:
 
 	static bool HandleBreakpointHit(BreakPointCpu cpu, u32 addr);
 
+	using ExecHookCallback = std::function<bool(BreakPointCpu cpu, u32 addr)>;
+	using MemHookCallback = std::function<bool(BreakPointCpu cpu, u32 addr, u32 size, bool write, u32 pc)>;
+	static void SetExecHookCallback(ExecHookCallback cb);
+	static void SetMemHookCallback(MemHookCallback cb);
+
 	static void AddMemCheck(BreakPointCpu cpu, u32 start, u32 end, MemCheckCondition cond, MemCheckResult result);
 	static void RemoveMemCheck(BreakPointCpu cpu, u32 start, u32 end);
 	static void ChangeMemCheck(BreakPointCpu cpu, u32 start, u32 end, MemCheckCondition cond, MemCheckResult result);
@@ -155,6 +161,7 @@ public:
 	static void ClearAllMemChecks();
 
 	static bool HandleMemCheckHit(BreakPointCpu cpu, u32 start, u32 end);
+	static bool HandleMemCheckHit(BreakPointCpu cpu, u32 start, u32 end, u32 addr, u32 size, bool write, u32 pc);
 
 
 	static void SetSkipFirst(BreakPointCpu cpu, u32 pc);
@@ -204,6 +211,8 @@ private:
 
 	static std::vector<MemCheck> memChecks_;
 	static std::vector<MemCheck*> cleanupMemChecks_;
+	static ExecHookCallback execHookCallback_;
+	static MemHookCallback memHookCallback_;
 };
 
 
