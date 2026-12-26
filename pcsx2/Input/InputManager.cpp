@@ -877,6 +877,13 @@ void InputManager::AddHotkeyBindings(SettingsInterface& si, bool is_profile)
 	}
 }
 
+static InputManager::PadInputCallback s_pad_input_callback = nullptr;
+
+void InputManager::SetPadInputCallback(PadInputCallback callback)
+{
+	s_pad_input_callback = callback;
+}
+
 void InputManager::AddPadBindings(SettingsInterface& si, u32 pad_index, bool is_profile, SettingsInterface* nav_si)
 {
 	const Pad::ControllerType type = EmuConfig.Pad.Ports[pad_index].Type;
@@ -913,7 +920,11 @@ void InputManager::AddPadBindings(SettingsInterface& si, u32 pad_index, bool is_
 					const float deadzone = si.GetFloatValue(section.c_str(), fmt::format("{}Deadzone", bi.name).c_str(), 0.0f);
 					AddBindings(
 						bindings, InputAxisEventHandler{[pad_index, bind_index = bi.bind_index, sensitivity, deadzone](InputBindingKey key, float value) {
-							Pad::SetControllerState(pad_index, bind_index, ApplySingleBindingScale(sensitivity, deadzone, value));
+							const float scaled = ApplySingleBindingScale(sensitivity, deadzone, value);
+							if (s_pad_input_callback)
+								s_pad_input_callback(pad_index, bind_index, scaled);
+							else
+								Pad::SetControllerState(pad_index, bind_index, scaled);
 						}},
 						bi.bind_type, si, section.c_str(), bi.name, is_profile);
 				}
