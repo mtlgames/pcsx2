@@ -32,9 +32,34 @@ pcsx2-headless ROM --out DIR --bios FILE --lua SCRIPT [--memcard FILE] [--timeou
   - `read8/16/32/64`, `write8/16/32/64`, `read_bytes`, `write_bytes`, `read_iop8/16/32`, `write_iop8/16/32`
   - `dump_ram(path)` (32 MB EE RAM), `dump_iop_ram(path)` (2 MB IOP RAM), `dump_vram(path)` (4 MB GS VRAM)
   - `pc([cpu])`, `get_reg(name[, cpu])`, `set_reg(name, val[, cpu])`
+  - `input()` (the pad state of this frame as a route spec), `set_title(text)`, `key(name)` (`--play`: held, or tapped
+    since the last call; PCSX2 key names), `copy_memcard(path)` (Slot 1 as written so far, with the checksum PCSX2
+    compares when it loads a state), `save_state(path, true)` (zipped on a thread, no wait)
   - `on_exec(addr, fn[, cpu])`, `on_read(lo, hi, fn[, cpu])`, `on_write(lo, hi, fn[, cpu])`, `clear_hooks()`
 
+### `--play`: the same core in a window (Windows)
+
+```
+pcsx2-headless ROM --out DIR --bios FILE --lua SCRIPT --play [--ini PCSX2.ini] [--pause-unfocused] [--memcard FILE]
+```
+
+For a person playing a build while a script watches (translate-retro-game's `humanqa.py`): a resizable window, sound,
+normal speed, and the player's controls. Every other setting stays as in a headless run, Software GS included, so a
+state and route taken here replay on the same machine, without the window.
+
+- **Controls:** `[Pad1]`, `[InputSources]`, `[SPU2/Output]` and the `TogglePause`, `ToggleTurbo`, `HoldTurbo` hotkeys
+  come from `--ini` (PCSX2's defaults without it: Space, Tab, Period). When `[Pad1]` has no controller, the first one
+  plugged in is mapped next to the keyboard. State, reset and graphics hotkeys are left out: they would break a replay.
+- **Input is replayable:** the host pad is applied once per frame, before `on_frame`, rounded to what a route line
+  holds (sticks to 0.01, buttons fully pressed or not). Pressure-sensitive buttons and the Analog toggle are not passed on.
+- `--pause-unfocused` pauses while another window has the focus. Closing the window ends the run with exit code 0.
+- States can be saved right after a memory card write, which PCSX2 otherwise refuses for 5 s: keep `copy_memcard`'s
+  copy with the state.
+
 ## Core changes from upstream
+
+- `pcsx2/Input/InputManager.{h,cpp}`: adds an optional `SetPadInputCallback` that receives bound host pad input in
+  place of the emulated pad (`--play`). When unset, upstream behaviour is identical.
 
 - `pcsx2/DebugTools/Breakpoints.{h,cpp}`: adds optional `SetExecHookCallback` and `SetMemHookCallback` hooks invoked
   from `HandleBreakpointHit` / `HandleMemCheckHit`. When a callback handles a hit and returns `true`, execution

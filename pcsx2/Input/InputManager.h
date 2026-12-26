@@ -289,6 +289,11 @@ namespace InputManager
 	/// Returns true if there is an interception hook present.
 	bool HasHook();
 
+	/// agent-qa: when set, bound host pad input is passed here instead of to the emulated pad, so a frontend can
+	/// apply (and record) it once per frame. nullptr (the default) keeps upstream behaviour.
+	using PadInputCallback = void (*)(u32 pad_index, u32 bind_index, float value);
+	void SetPadInputCallback(PadInputCallback callback);
+
 	/// Internal method used by pads to dispatch vibration updates to input sources.
 	/// Intensity is normalized from 0 to 1.
 	void SetUSBVibrationIntensity(u32 port, float large_or_single_motor_intensity, float small_motor_intensity);

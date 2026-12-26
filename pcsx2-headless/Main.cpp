@@ -5,8 +5,10 @@
 // Supports native route playback (zero Lua overhead) and embedded Lua 5.4 scripting with
 // EE/IOP memory, registers, JIT exec/read/write hooks, GS VRAM dump, fast PNG screenshots,
 // path-based .p2s savestates, and isolated per-run 8 MB .ps2 memory cards.
+// --play opens the same core in a window for a person: sound, normal speed, their pad and keys (human QA sessions).
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -65,6 +67,7 @@ extern "C" {
 #include "pcsx2/ImGui/ImGuiFullscreen.h"
 #include "pcsx2/ImGui/ImGuiManager.h"
 #include "pcsx2/Input/InputManager.h"
+#include "pcsx2/INISettingsInterface.h"
 #include "pcsx2/IopMem.h"
 #include "pcsx2/MTGS.h"
 #include "pcsx2/Memory.h"
@@ -73,6 +76,7 @@ extern "C" {
 #include "pcsx2/SIO/Memcard/MemoryCardFile.h"
 #include "pcsx2/SIO/Pad/Pad.h"
 #include "pcsx2/SIO/Pad/PadDualshock2.h"
+#include "pcsx2/SIO/Sio.h"
 #include "pcsx2/VMManager.h"
 
 #include "svnrev.h"
@@ -200,6 +204,9 @@ struct Config
 	bool apply_aspect = true;
 	bool fastboot = true;
 	bool verbose = false;
+	bool play = false;
+	bool pause_unfocused = false;
+	std::string ini_path;
 	std::set<u64> shots;
 };
 
@@ -324,6 +331,26 @@ static void ApplyPadState(const PadState& ps)
 	Pad::SetControllerState(0, PadDualshock2::PAD_R_DOWN, ps.ry > 0.0f ? ps.ry : 0.0f);
 }
 
+// The inverse of ParseButtonSpec: what a route line or set_input() needs to repeat this pad state exactly.
+static std::string FormatPadState(const PadState& ps)
+{
+	static constexpr const char* NAMES[] = {"up", "right", "down", "left", "triangle", "circle", "cross", "square",
+		"select", "start", "l1", "l2", "r1", "r2", "l3", "r3"};
+	static_assert(std::size(NAMES) == PadDualshock2::PAD_R3 + 1);
+	std::string out;
+	for (u32 b = 0; b < std::size(NAMES); b++)
+	{
+		if ((ps.digital_mask >> b) & 1u)
+			out += (out.empty() ? "" : "+") + std::string(NAMES[b]);
+	}
+	for (const auto& [name, v] : {std::pair{"lx", ps.lx}, {"ly", ps.ly}, {"rx", ps.rx}, {"ry", ps.ry}})
+	{
+		if (v != 0.0f)
+			out += fmt::format("{}{}={:.2f}", out.empty() ? "" : "+", name, v);
+	}
+	return out.empty() ? "-" : out;
+}
+
 static bool TakeScreenshotPNG(const std::string& path, bool apply_aspect)
 {
 	u32 w = 0, h = 0;
@@ -364,6 +391,354 @@ static void StopVMWithCode(int code)
 		s_exit_code.store(code);
 		VMManager::SetState(VMState::Stopping);
 	}
+}
+
+// ---------------------------------------------------------------------------
+// --play: a Win32 window, the player's own pad and keys, sound, normal speed (Lua drives the rest)
+// ---------------------------------------------------------------------------
+// Host input lands in s_host_pad and is applied to the emulated pad once per frame, rounded to what a route line can
+// hold. The game therefore never sees input that a headless replay of the route can't repeat.
+// shortcut: buttons are fully pressed or not pressed, add pressures to the route format if a game needs them.
+static std::array<float, PadDualshock2::LENGTH> s_host_pad{};
+static float s_stick_scale = 1.0f;
+static float s_stick_deadzone = 0.0f;
+static float s_button_deadzone = 0.0f;
+static int s_invert_l = 0;
+static int s_invert_r = 0;
+static bool s_focus_paused = false;
+
+static void OnHostPadInput(u32 pad_index, u32 bind_index, float value)
+{
+	if (pad_index == 0 && bind_index < s_host_pad.size())
+		s_host_pad[bind_index] = value;
+}
+
+static PadState HostPadState()
+{
+	PadState ps;
+	for (u32 b = 0; b <= PadDualshock2::PAD_R3; b++)
+	{
+		if (s_host_pad[b] > std::max(s_button_deadzone, 0.12f)) // XInput's trigger threshold: resting triggers drift
+			ps.digital_mask |= (1u << b);
+	}
+	auto stick = [](u32 left, u32 right, u32 up, u32 down, int invert, float& out_x, float& out_y) {
+		const float x = s_host_pad[right] - s_host_pad[left];
+		const float y = s_host_pad[down] - s_host_pad[up];
+		if (std::hypot(x, y) <= s_stick_deadzone)
+			return;
+		auto axis = [](float v, bool inv) {
+			const long hundredths = std::lround(std::clamp(v * s_stick_scale, -1.0f, 1.0f) * 100.0f);
+			return static_cast<float>(inv ? -hundredths : hundredths) / 100.0f;
+		};
+		out_x = axis(x, (invert & 1) != 0);
+		out_y = axis(y, (invert & 2) != 0);
+	};
+	stick(PadDualshock2::PAD_L_LEFT, PadDualshock2::PAD_L_RIGHT, PadDualshock2::PAD_L_UP, PadDualshock2::PAD_L_DOWN,
+		s_invert_l, ps.lx, ps.ly);
+	stick(PadDualshock2::PAD_R_LEFT, PadDualshock2::PAD_R_RIGHT, PadDualshock2::PAD_R_UP, PadDualshock2::PAD_R_DOWN,
+		s_invert_r, ps.rx, ps.ry);
+	return ps;
+}
+
+// PCSX2's keyboard binding names (pcsx2-qt/QtKeyCodes.cpp) -> window keys. 0 when unknown.
+static constexpr u32 KEY_NUMPAD_ENTER = 0x100 | 0x0D; // same virtual key as Return, told apart by its extended bit
+static u32 LookupKey(std::string_view name)
+{
+#ifdef _WIN32
+	static constexpr std::pair<const char*, u32> NAMES[] = {{"Escape", VK_ESCAPE}, {"Tab", VK_TAB},
+		{"Backspace", VK_BACK}, {"Return", VK_RETURN}, {"Enter", KEY_NUMPAD_ENTER}, {"Insert", VK_INSERT},
+		{"Delete", VK_DELETE}, {"Pause", VK_PAUSE}, {"Print", VK_SNAPSHOT}, {"Clear", VK_CLEAR}, {"Home", VK_HOME},
+		{"End", VK_END}, {"Left", VK_LEFT}, {"Up", VK_UP}, {"Right", VK_RIGHT}, {"Down", VK_DOWN},
+		{"PageUp", VK_PRIOR}, {"PageDown", VK_NEXT}, {"Shift", VK_SHIFT}, {"Control", VK_CONTROL}, {"Alt", VK_MENU},
+		{"Meta", VK_LWIN}, {"CapsLock", VK_CAPITAL}, {"NumLock", VK_NUMLOCK}, {"ScrollLock", VK_SCROLL},
+		{"Menu", VK_APPS}, {"Space", VK_SPACE}, {"Semicolon", VK_OEM_1}, {"Colon", VK_OEM_1}, {"Equal", VK_OEM_PLUS},
+		{"Plus", VK_OEM_PLUS}, {"Comma", VK_OEM_COMMA}, {"Minus", VK_OEM_MINUS}, {"Period", VK_OEM_PERIOD},
+		{"Slash", VK_OEM_2}, {"QuoteLeft", VK_OEM_3}, {"BracketLeft", VK_OEM_4}, {"Backslash", VK_OEM_5},
+		{"BracketRight", VK_OEM_6}, {"Apostrophe", VK_OEM_7}, {"NumpadPlus", VK_ADD}, {"NumpadMinus", VK_SUBTRACT},
+		{"NumpadAsterisk", VK_MULTIPLY}, {"NumpadSlash", VK_DIVIDE}, {"NumpadPeriod", VK_DECIMAL},
+		{"NumpadEnter", KEY_NUMPAD_ENTER}};
+	for (const auto& [key, vk] : NAMES)
+	{
+		if (StringUtil::compareNoCase(name, key))
+			return vk;
+	}
+	if (name.size() == 1 && std::isalnum(static_cast<unsigned char>(name[0])))
+		return static_cast<u32>(std::toupper(static_cast<unsigned char>(name[0])));
+	if (name.size() == 7 && StringUtil::StartsWithNoCase(name, "Numpad") && std::isdigit(static_cast<unsigned char>(name[6])))
+		return VK_NUMPAD0 + (name[6] - '0');
+	if (name.size() > 1 && (name[0] == 'F' || name[0] == 'f'))
+	{
+		const std::optional<u32> n = StringUtil::FromChars<u32>(name.substr(1));
+		if (n.has_value() && *n >= 1 && *n <= 24)
+			return VK_F1 + *n - 1;
+	}
+#endif
+	return 0;
+}
+
+#ifdef _WIN32
+static std::atomic<HWND> s_hwnd{nullptr};
+static std::thread s_window_thread; // its own message loop: a paused or stalled VM never freezes the window
+static std::mutex s_window_mutex;
+static std::vector<std::pair<u32, bool>> s_key_events; // guarded by s_window_mutex
+static std::set<u32> s_keys_seen; // CPU thread: pressed since Lua last asked, so a tap between frames counts
+static std::set<u32> s_keys_down; // CPU thread
+static std::atomic<bool> s_window_focused{false};
+static std::atomic<bool> s_window_closed{false};
+static std::atomic<u32> s_window_size{0}; // width << 16 | height, 0 when applied
+
+static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+	switch (msg)
+	{
+		case WM_KEYDOWN:
+		case WM_KEYUP:
+		case WM_SYSKEYDOWN:
+		case WM_SYSKEYUP:
+		{
+			const bool down = (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);
+			const u32 key = (wParam == VK_RETURN && (lParam & (1 << 24))) ? KEY_NUMPAD_ENTER : static_cast<u32>(wParam);
+			if (!down || !(lParam & (1 << 30))) // bit 30: auto-repeat
+			{
+				std::lock_guard lock(s_window_mutex);
+				s_key_events.emplace_back(key, down);
+			}
+			if (wParam == VK_F4 && msg == WM_SYSKEYDOWN)
+				break; // Alt+F4 closes the window
+			return 0; // no menu activation on Alt or F10
+		}
+		case WM_SETFOCUS:
+			s_window_focused = true;
+			return 0;
+		case WM_KILLFOCUS:
+		{
+			std::lock_guard lock(s_window_mutex);
+			s_key_events.emplace_back(0, false); // the key-up goes to another window: release everything
+			s_window_focused = false;
+			return 0;
+		}
+		case WM_SIZE:
+			if (wParam != SIZE_MINIMIZED)
+				s_window_size = (static_cast<u32>(LOWORD(lParam)) << 16) | HIWORD(lParam);
+			return 0;
+		case WM_ERASEBKGND:
+			return 1;
+		case WM_CLOSE:
+			s_window_closed = true; // the CPU thread stops the VM, then DestroyPlayWindow() runs
+			return 0;
+		case WM_APP:
+			DestroyWindow(hwnd);
+			return 0;
+		case WM_DESTROY:
+			PostQuitMessage(0);
+			return 0;
+	}
+	return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+static bool CreatePlayWindow()
+{
+	static std::atomic<bool> ready{false}; // static: the thread still touches it (notify) after wait() returns
+	s_window_thread = std::thread([]() {
+		SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+		WNDCLASSEXW wc = {};
+		wc.cbSize = sizeof(wc);
+		wc.lpfnWndProc = WndProc;
+		wc.hInstance = GetModuleHandleW(nullptr);
+		wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+		wc.lpszClassName = L"PCSX2QAPlay";
+		RegisterClassExW(&wc);
+		const UINT dpi = GetDpiForSystem();
+		RECT rc = {0, 0, MulDiv(960, dpi, 96), MulDiv(720, dpi, 96)};
+		AdjustWindowRectExForDpi(&rc, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi);
+		const HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"PCSX2 QA", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT,
+			CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top, nullptr, nullptr, wc.hInstance, nullptr);
+		s_hwnd = hwnd;
+		if (hwnd)
+			ShowWindow(hwnd, SW_SHOWNOACTIVATE); // whoever started the session decides when it takes the focus
+		ready = true;
+		ready.notify_one();
+		MSG msg;
+		while (hwnd && GetMessageW(&msg, nullptr, 0, 0) > 0)
+		{
+			TranslateMessage(&msg);
+			DispatchMessageW(&msg);
+		}
+	});
+	ready.wait(false);
+	return s_hwnd.load() != nullptr;
+}
+
+static void DestroyPlayWindow()
+{
+	if (const HWND hwnd = s_hwnd.exchange(nullptr))
+		PostMessageW(hwnd, WM_APP, 0, 0);
+	if (s_window_thread.joinable())
+		s_window_thread.join();
+}
+
+static void SetPlayTitle(const std::string& title)
+{
+	if (const HWND hwnd = s_hwnd.load())
+		SetWindowTextW(hwnd, StringUtil::UTF8StringToWideString(title).c_str());
+}
+
+static void DrainWindowEvents()
+{
+	std::vector<std::pair<u32, bool>> events;
+	{
+		std::lock_guard lock(s_window_mutex);
+		events.swap(s_key_events);
+	}
+	for (const auto& [key, down] : events)
+	{
+		if (key == 0)
+		{
+			s_keys_down.clear();
+			InputManager::ClearBindStateFromSource(InputManager::MakeHostKeyboardKey(0));
+			continue;
+		}
+		if (down)
+		{
+			s_keys_down.insert(key);
+			s_keys_seen.insert(key);
+		}
+		else
+		{
+			s_keys_down.erase(key);
+		}
+		InputManager::InvokeEvents(InputManager::MakeHostKeyboardKey(key), down ? 1.0f : 0.0f);
+	}
+	if (const u32 size = s_window_size.exchange(0))
+		MTGS::ResizeDisplayWindow(size >> 16, size & 0xFFFF, 1.0f);
+	if (s_window_closed)
+		StopVMWithCode(0);
+}
+
+static bool TakeKey(u32 key)
+{
+	return s_keys_seen.erase(key) > 0 || s_keys_down.count(key) > 0;
+}
+
+static bool PlayUnfocused() { return s_cfg.pause_unfocused && !s_window_focused; }
+
+static std::optional<WindowInfo> PlayWindowInfo()
+{
+	const HWND hwnd = s_hwnd.load();
+	if (!hwnd)
+		return std::nullopt;
+	RECT rc = {};
+	GetClientRect(hwnd, &rc);
+	WindowInfo wi;
+	wi.type = WindowInfo::Type::Win32;
+	wi.window_handle = hwnd;
+	wi.surface_width = static_cast<u32>(std::max<LONG>(rc.right, 1));
+	wi.surface_height = static_cast<u32>(std::max<LONG>(rc.bottom, 1));
+	wi.surface_scale = 1.0f;
+	return wi;
+}
+#else
+static bool CreatePlayWindow() { return false; }
+static void DestroyPlayWindow() {}
+static void SetPlayTitle(const std::string&) {}
+static void DrainWindowEvents() {}
+static bool TakeKey(u32) { return false; }
+static bool PlayUnfocused() { return false; }
+static std::optional<WindowInfo> PlayWindowInfo() { return std::nullopt; }
+#endif
+
+// Start of a frame: the player's input for it.
+static void PlayFrame()
+{
+	DrainWindowEvents();
+	if (s_stopping)
+		return;
+	InputManager::PollSources();
+	s_current_pad = HostPadState();
+	if (PlayUnfocused() && VMManager::GetState() == VMState::Running)
+	{
+		s_focus_paused = true;
+		VMManager::SetPaused(true);
+	}
+}
+
+// Paused: by the player's TogglePause key, or because another window (the note prompt) has the focus.
+static void PlayPaused()
+{
+	DrainWindowEvents();
+	if (s_stopping)
+		return;
+	VMManager::IdlePollUpdate();
+	if (s_focus_paused && !PlayUnfocused())
+	{
+		s_focus_paused = false;
+		VMManager::SetPaused(false);
+		return;
+	}
+	std::this_thread::sleep_for(std::chrono::milliseconds(10));
+}
+
+// The player's PCSX2.ini: pad, sources, sound, and the hotkeys that don't change what a replay sees. Everything else
+// stays at pcsx2-headless's settings, so a replay runs on the machine that was played.
+static bool LoadPlaySettings()
+{
+	static constexpr const char* PAD = "Pad1";
+	std::vector<std::pair<std::string, std::string>> hotkeys = {
+		{"HoldTurbo", "Keyboard/Period"}, {"ToggleTurbo", "Keyboard/Tab"}, {"TogglePause", "Keyboard/Space"}};
+	if (!s_cfg.ini_path.empty())
+	{
+		INISettingsInterface ini(s_cfg.ini_path);
+		if (!ini.Load())
+		{
+			std::fprintf(stderr, "Can't read --ini %s\n", s_cfg.ini_path.c_str());
+			return false;
+		}
+		for (const char* section : {PAD, "InputSources", "SPU2/Output"})
+		{
+			const auto items = ini.GetKeyValueList(section);
+			if (!items.empty())
+				s_settings.SetKeyValueList(section, items);
+		}
+		for (auto& [key, binding] : hotkeys)
+			binding = ini.GetStringValue("Hotkeys", key.c_str(), binding.c_str());
+	}
+	s_settings.ClearSection("Hotkeys");
+	for (const auto& [key, binding] : hotkeys)
+	{
+		if (!binding.empty())
+			s_settings.SetStringValue("Hotkeys", key.c_str(), binding.c_str());
+	}
+
+	// No controller mapped: the first one plugged in works next to the keyboard, in the usual layout.
+	const Pad::ControllerInfo* info = Pad::GetControllerInfo(Pad::ControllerType::DualShock2);
+	bool controller = false;
+	for (const InputBindingInfo& bi : info->bindings)
+	{
+		for (const std::string& b : s_settings.GetStringList(PAD, bi.name))
+			controller |= !StringUtil::StartsWithNoCase(b, "Keyboard") && !StringUtil::StartsWithNoCase(b, "Pointer");
+	}
+	if (!controller)
+	{
+		static constexpr std::pair<const char*, const char*> SDL[] = {{"Up", "DPadUp"}, {"Right", "DPadRight"},
+			{"Down", "DPadDown"}, {"Left", "DPadLeft"}, {"Triangle", "FaceNorth"}, {"Circle", "FaceEast"},
+			{"Cross", "FaceSouth"}, {"Square", "FaceWest"}, {"Select", "Back"}, {"Start", "Start"},
+			{"L1", "LeftShoulder"}, {"L2", "+LeftTrigger"}, {"R1", "RightShoulder"}, {"R2", "+RightTrigger"},
+			{"L3", "LeftStick"}, {"R3", "RightStick"}, {"LUp", "-LeftY"}, {"LRight", "+LeftX"}, {"LDown", "+LeftY"},
+			{"LLeft", "-LeftX"}, {"RUp", "-RightY"}, {"RRight", "+RightX"}, {"RDown", "+RightY"}, {"RLeft", "-RightX"}};
+		for (const auto& [bind, name] : SDL)
+			s_settings.AddToStringList(PAD, bind, fmt::format("SDL-0/{}", name).c_str());
+	}
+
+	// The emulated pad keeps the replay's settings; HostPadState() applies the player's.
+	s_stick_scale = s_settings.GetFloatValue(PAD, "AxisScale", Pad::DEFAULT_STICK_SCALE) / Pad::DEFAULT_STICK_SCALE;
+	s_stick_deadzone = s_settings.GetFloatValue(PAD, "Deadzone", Pad::DEFAULT_STICK_DEADZONE);
+	s_button_deadzone = s_settings.GetFloatValue(PAD, "ButtonDeadzone", Pad::DEFAULT_BUTTON_DEADZONE);
+	s_invert_l = s_settings.GetIntValue(PAD, "InvertL", 0);
+	s_invert_r = s_settings.GetIntValue(PAD, "InvertR", 0);
+	for (const char* key : {"AxisScale", "Deadzone", "ButtonDeadzone", "InvertL", "InvertR", "UseDiagonalScaleCorrection",
+			 "PressureModifier"})
+		s_settings.DeleteValue(PAD, key);
+	return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -516,9 +891,21 @@ static int l_screenshot(lua_State* L)
 static int l_save_state(lua_State* L)
 {
 	const char* path = luaL_checkstring(L, 1);
+	// PCSX2 refuses states for 5 s after a memory card write, as a state without its card can lose a save. A session
+	// keeps the card with each state (copy_memcard), and people report what they see on the save screen.
+	if (s_cfg.play)
+		MemcardBusy::ClearBusy();
+	if (lua_toboolean(L, 2)) // zip and write on a thread: the game doesn't stop for it (--play rewind states)
+	{
+		VMManager::SaveState(path, true, false, [p = std::string(path)](const std::string& e) {
+			std::fprintf(stderr, "save_state %s: %s\n", p.c_str(), e.c_str());
+		});
+		return 0;
+	}
 	std::string err;
 	if (!SaveStateSync(path, &err))
 		return luaL_error(L, "save_state failed: %s", err.c_str());
+	std::fflush(nullptr); // the memory card file, for whoever copies it with the state
 	lua_pushboolean(L, 1);
 	return 1;
 }
@@ -728,6 +1115,47 @@ static int l_frame(lua_State* L)  { lua_pushinteger(L, static_cast<lua_Integer>(
 static int l_serial(lua_State* L) { std::string s = VMManager::GetDiscSerial(); lua_pushlstring(L, s.data(), s.size()); return 1; }
 static int l_crc(lua_State* L)    { lua_pushinteger(L, VMManager::GetDiscCRC()); return 1; }
 
+// The Slot 1 card as the game has written it so far. A state loaded with any other card gets the card pulled out and
+// put back (a second without one); PCSX2 compares a checksum that it stores in the file only when it closes it.
+static int l_copy_memcard(lua_State* L)
+{
+	const fs::path dst = fs::u8path(luaL_checkstring(L, 1));
+	std::error_code ec;
+	std::fflush(nullptr);
+	fs::copy_file(fs::u8path(Path::Combine(s_cfg.out_dir, "memcard1.ps2")), dst, fs::copy_options::overwrite_existing, ec);
+	const u64 checksum = FileMcd_GetCRC(0, 0);
+	std::fstream f(dst, std::ios::binary | std::ios::in | std::ios::out);
+	f.seekp(0x210); // FileMemoryCard::m_chkaddr
+	f.write(reinterpret_cast<const char*>(&checksum), sizeof(checksum));
+	f.close();
+	if (ec || !f)
+		return luaL_error(L, "copy_memcard failed: %s", ec ? ec.message().c_str() : "write error");
+	return 0;
+}
+
+static int l_input(lua_State* L)
+{
+	const std::string s = FormatPadState(s_current_pad);
+	lua_pushlstring(L, s.data(), s.size());
+	return 1;
+}
+
+static int l_key(lua_State* L)
+{
+	const char* name = luaL_checkstring(L, 1);
+	const u32 key = LookupKey(name);
+	if (!key)
+		return luaL_error(L, "unknown key '%s' (PCSX2 names: PageDown, F9, Insert, A...)", name);
+	lua_pushboolean(L, TakeKey(key));
+	return 1;
+}
+
+static int l_set_title(lua_State* L)
+{
+	SetPlayTitle(luaL_checkstring(L, 1));
+	return 0;
+}
+
 static bool InitLua(const std::string& script_path)
 {
 	s_L = luaL_newstate();
@@ -771,6 +1199,10 @@ static bool InitLua(const std::string& script_path)
 		{"frame", l_frame},
 		{"serial", l_serial},
 		{"crc", l_crc},
+		{"copy_memcard", l_copy_memcard},
+		{"input", l_input},
+		{"key", l_key},
+		{"set_title", l_set_title},
 		{nullptr, nullptr}
 	};
 
@@ -941,6 +1373,12 @@ static void OnFrameLua()
 {
 	if (!s_L || s_stopping)
 		return;
+	if (s_cfg.play)
+	{
+		PlayFrame();
+		if (s_stopping)
+			return;
+	}
 	s_frame++;
 	// Re-apply held pad state every frame
 	ApplyPadState(s_current_pad);
@@ -980,6 +1418,8 @@ void Host::BeginTextInput() {}
 void Host::EndTextInput() {}
 std::optional<WindowInfo> Host::GetTopLevelWindowInfo()
 {
+	if (auto play = PlayWindowInfo())
+		return play;
 	WindowInfo wi;
 	wi.type = WindowInfo::Type::Surfaceless;
 	return wi;
@@ -990,6 +1430,8 @@ void Host::SetMouseMode(bool, bool) {}
 void Host::SetMouseLock(bool) {}
 std::optional<WindowInfo> Host::AcquireRenderWindow(bool)
 {
+	if (auto play = PlayWindowInfo())
+		return play;
 	WindowInfo wi;
 	wi.type = WindowInfo::Type::Surfaceless;
 	return wi;
@@ -1059,7 +1501,11 @@ std::string Host::TranslatePluralToString(const char*, const char* msg, const ch
 	}
 	return ret;
 }
-std::optional<u32> InputManager::ConvertHostKeyboardStringToCode(const std::string_view) { return std::nullopt; }
+std::optional<u32> InputManager::ConvertHostKeyboardStringToCode(const std::string_view str)
+{
+	const u32 key = LookupKey(str);
+	return key ? std::optional<u32>(key) : std::nullopt;
+}
 std::optional<std::string> InputManager::ConvertHostKeyboardCodeToString(u32) { return std::nullopt; }
 const char* InputManager::ConvertHostKeyboardCodeToIcon(u32) { return nullptr; }
 
@@ -1096,6 +1542,9 @@ static void PrintHelp(const char* prog)
 		"  --raw-aspect       Save uncorrected internal resolution pixels\n"
 		"  --slowboot         Boot through BIOS logo instead of fastboot\n"
 		"  --timeout SEC      Wall-clock timeout in seconds (exit 124)\n"
+		"  --play             Play in a window: sound, normal speed, your pad and keys (needs --lua; Windows)\n"
+		"  --ini FILE         --play: take pad bindings, sound and turbo/pause keys from this PCSX2.ini\n"
+		"  --pause-unfocused  --play: pause while another window has the focus\n"
 		"  --verbose          Print PCSX2 info logs to stderr\n"
 		"  --help             Show this help\n",
 		GIT_REV, prog);
@@ -1184,6 +1633,9 @@ static bool ParseArgs(int argc, char* argv[])
 		else if (a == "--raw-aspect") { s_cfg.apply_aspect = false; }
 		else if (a == "--slowboot") { s_cfg.fastboot = false; }
 		else if (a == "--verbose") { s_cfg.verbose = true; }
+		else if (a == "--play") { s_cfg.play = true; }
+		else if (a == "--pause-unfocused") { s_cfg.pause_unfocused = true; }
+		else if (a == "--ini") { if (auto v = need("--ini")) s_cfg.ini_path = v; else return false; }
 		else if (a == "--debugger" || a == "--interp") { /* accepted for emu.py parity */ }
 		else if (!a.empty() && a[0] == '-')
 		{
@@ -1209,6 +1661,11 @@ static bool ParseArgs(int argc, char* argv[])
 	if (s_cfg.lua_script.empty() && s_cfg.route_file.empty() && s_cfg.frames == 0)
 	{
 		std::fprintf(stderr, "Give --route, --frames, or --lua\n");
+		return false;
+	}
+	if (s_cfg.play && s_cfg.lua_script.empty())
+	{
+		std::fprintf(stderr, "--play needs --lua\n");
 		return false;
 	}
 	if (!s_cfg.route_file.empty() && !LoadRouteFile(s_cfg.route_file))
@@ -1335,8 +1792,22 @@ static bool InitPCSX2Config()
 	s_settings.SetBoolValue("InputSources", "XInput", false);
 	s_settings.SetBoolValue("InputSources", "DInput", false);
 	s_settings.SetStringValue("Pad1", "Type", "DualShock2");
-	Pad::ClearPortBindings(s_settings, 0);
-	s_settings.ClearSection("Hotkeys");
+	if (s_cfg.play)
+	{
+		s_settings.SetStringValue("SPU2/Output", "Backend", "Cubeb");
+		s_settings.SetStringValue("SPU2/Output", "SyncMode", "TimeStretch");
+		s_settings.SetBoolValue("SPU2/Output", "OutputMuted", false);
+		s_settings.SetBoolValue("InputSources", "SDL", true);
+		if (!LoadPlaySettings())
+			return false;
+		s_settings.SetStringValue("Pad1", "Type", "DualShock2");
+		InputManager::SetPadInputCallback(OnHostPadInput);
+	}
+	else
+	{
+		Pad::ClearPortBindings(s_settings, 0);
+		s_settings.ClearSection("Hotkeys");
+	}
 
 	// Quiet logging unless --verbose
 	s_settings.SetBoolValue("Logging", "EnableSystemConsole", false);
@@ -1384,6 +1855,13 @@ int main(int argc, char* argv[])
 	if (s_cfg.lua_script.empty())
 		s_log_file.open(fs::u8path(Path::Combine(s_cfg.out_dir, "log.txt")), std::ios::trunc);
 
+	if (s_cfg.play && !CreatePlayWindow())
+	{
+		std::fprintf(stderr, "--play: can't open a window (Windows only)\n");
+		DestroyPlayWindow();
+		return 2;
+	}
+
 	// Optional wall-clock timeout watchdog
 	std::thread watchdog;
 	if (s_cfg.timeout_sec > 0)
@@ -1406,7 +1884,7 @@ int main(int argc, char* argv[])
 	VMBootParameters params;
 	params.filename = ResolveCueIfNeeded(s_cfg.rom);
 	params.fast_boot = s_cfg.fastboot;
-	params.start_unlimited = true;
+	params.start_unlimited = !s_cfg.play;
 
 	int rc = 1;
 	if (VMManager::Internal::CPUThreadInitialize())
@@ -1422,9 +1900,14 @@ int main(int argc, char* argv[])
 			if (ok && !s_stopping)
 			{
 				VMManager::SetState(VMState::Running);
-				VMManager::SetLimiterMode(LimiterModeType::Unlimited);
-				while (VMManager::GetState() == VMState::Running)
-					VMManager::Execute();
+				VMManager::SetLimiterMode(s_cfg.play ? LimiterModeType::Nominal : LimiterModeType::Unlimited);
+				for (VMState st; (st = VMManager::GetState()) == VMState::Running || (s_cfg.play && st == VMState::Paused);)
+				{
+					if (st == VMState::Running)
+						VMManager::Execute();
+					else
+						PlayPaused();
+				}
 			}
 
 			ShutdownLua();
@@ -1438,6 +1921,7 @@ int main(int argc, char* argv[])
 		}
 		VMManager::Internal::CPUThreadShutdown();
 	}
+	DestroyPlayWindow();
 
 	s_done.store(true);
 	if (watchdog.joinable())
