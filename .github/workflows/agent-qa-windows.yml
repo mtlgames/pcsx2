@@ -44,7 +44,7 @@ jobs:
           cp build-headless/pcsx2-headless/pcsx2-headless.exe pkg/
           for pat in freetype.dll harfbuzz.dll jpeg62.dll libpng16.dll libsharpyuv.dll \
                      libwebp.dll libwebpdemux.dll libwebpmux.dll lz4.dll SDL3.dll \
-                     shaderc_shared.dll z.dll zstd.dll plutovg.dll plutosvg.dll ryml.dll \
+                     shaderc_shared.dll z.dll libz.dll zstd.dll plutovg.dll plutosvg.dll ryml.dll \
                      'avcodec-*.dll' 'avformat-*.dll' 'avutil-*.dll' 'swresample-*.dll' 'swscale-*.dll' \
                      dxcompiler.dll; do
             for f in deps/bin/$pat; do
@@ -61,6 +61,7 @@ jobs:
           Runtime DLLs come from PCSX2/pcsx2-windows-dependencies (latest-windows-dependencies). GPL-3.0+: source at the URL above.
           EOF
           sed -i 's/^          //' pkg/SOURCE-QA.txt
+          pkg/pcsx2-headless.exe --help > /dev/null # fails when a DLL is missing: the dependency bundle renames them
           zipname="pcsx2-headless-qa-$sha-win64.zip"
           (cd pkg && 7z a -tzip -bso0 "$GITHUB_WORKSPACE/$zipname" .)
           echo "ZIP=$zipname" >> "$GITHUB_ENV"
