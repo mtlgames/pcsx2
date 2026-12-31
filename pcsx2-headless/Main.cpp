@@ -1835,12 +1835,29 @@ static bool InitPCSX2Config()
 	return true;
 }
 
+static constexpr int EXIT_ASSERT = 134; // 128 + SIGABRT
+
+// A failed emulator check (pxAssertRel, pxFailRel) opens a message box by default, which stops an unattended run.
+// Exits instead of going on: the usual cause is a game reading wild pointers, which then hangs until --timeout.
+static void OnAssert(const char* msg)
+{
+	std::fprintf(stderr, "[ASSERT] frame %llu, EE pc %08x ra %08x: %s", static_cast<unsigned long long>(s_frame),
+		cpuRegs.pc, cpuRegs.GPR.n.ra.UL[0], msg);
+	std::fflush(stderr);
+	std::_Exit(EXIT_ASSERT);
+}
+
 #ifdef _WIN32
 #define main real_main
 #endif
 
 int main(int argc, char* argv[])
 {
+#ifdef _WIN32
+	SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX); // no crash or disk error boxes
+#endif
+	g_pxAssertHandler = OnAssert;
+
 	if (!ParseArgs(argc, argv))
 		return 2;
 

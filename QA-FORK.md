@@ -25,7 +25,10 @@ pcsx2-headless ROM --out DIR --bios FILE --lua SCRIPT [--memcard FILE] [--timeou
   screenshots (`fNNNNNN.png`, `final.png`) using `MTGS::SaveMemorySnapshot` + single-call zlib-level-1 PNG encoding,
   saves/loads standard PCSX2 `.p2s` savestates by path (`VMManager::SaveState`/`LoadState`), isolates Slot 1 memory
   card as `DIR/memcard1.ps2` (copied from `--memcard` or freshly created 8 MB card), writes `log.txt`, and exits with
-  a real code (`0` ok, `2` error, `124` timeout).
+  a real code (`0` ok, `2` error, `124` timeout, `134` failed PCSX2 check).
+- **No message boxes:** a failed PCSX2 check (`pxAssertRel`) prints `[ASSERT] frame N, EE pc X ra Y: file:line ...` to
+  stderr and exits with `134`, also with `--play`. Look at `pc`/`ra` first: `ReadFIFO_VIF1` there means the game read a wild
+  pointer, for example in a bad patch.
 - **Lua 5.4 (`--lua`):** Exposes `pcsx2.*`:
   - `on_frame(fn)`, `set_input(spec_or_table)`, `screenshot(path[, aspect])`, `save_state(path)`, `load_state(path)`,
     `quit(code)`, `frame()`, `serial()`, `crc()`

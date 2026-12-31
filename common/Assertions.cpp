@@ -18,6 +18,8 @@
 #include <signal.h>
 #endif
 
+void (*g_pxAssertHandler)(const char* msg) = nullptr;
+
 static std::mutex s_assertion_failed_mutex;
 
 static inline void FreezeThreads(void** handle)
@@ -31,7 +33,7 @@ static inline void FreezeThreads(void** handle)
 		{
 			do
 			{
-				if (threadEntry.th32ThreadID == GetCurrentThreadId())
+				if (threadEntry.th32OwnerProcessID != GetCurrentProcessId() || threadEntry.th32ThreadID == GetCurrentThreadId())
 					continue;
 
 				HANDLE hThread = OpenThread(THREAD_SUSPEND_RESUME, FALSE, threadEntry.th32ThreadID);
@@ -60,7 +62,7 @@ static inline void ResumeThreads(void* handle)
 		{
 			do
 			{
-				if (threadEntry.th32ThreadID == GetCurrentThreadId())
+				if (threadEntry.th32OwnerProcessID != GetCurrentProcessId() || threadEntry.th32ThreadID == GetCurrentThreadId())
 					continue;
 
 				HANDLE hThread = OpenThread(THREAD_SUSPEND_RESUME, FALSE, threadEntry.th32ThreadID);
@@ -81,11 +83,17 @@ void pxOnAssertFail(const char* file, int line, const char* func, const char* ms
 {
 	std::unique_lock guard(s_assertion_failed_mutex);
 
-	void* handle;
-	FreezeThreads(&handle);
-
 	char full_msg[512];
 	std::snprintf(full_msg, sizeof(full_msg), "%s:%d: assertion failed in function %s: %s\n", file, line, func, msg);
+
+	if (g_pxAssertHandler)
+	{
+		g_pxAssertHandler(full_msg);
+		return;
+	}
+
+	void* handle;
+	FreezeThreads(&handle);
 
 #if defined(_WIN32)
 	HANDLE error_handle = GetStdHandle(STD_ERROR_HANDLE);

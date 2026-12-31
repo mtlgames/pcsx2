@@ -22,6 +22,9 @@
 
 extern void pxOnAssertFail(const char* file, int line, const char* func, const char* msg);
 
+// When set, called instead of the message box (Windows) or abort. Execution goes on after the failed check if it returns.
+extern void (*g_pxAssertHandler)(const char* msg);
+
 #define pxAssertRel(cond, msg) do { if (!(cond)) [[unlikely]] { pxOnAssertFail(__FILE__, __LINE__, __pxFUNCTION__, msg); } } while(0)
 #define pxFailRel(msg) pxOnAssertFail(__FILE__, __LINE__, __pxFUNCTION__, msg)
 
